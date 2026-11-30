@@ -6,14 +6,15 @@ import logging
 import os
 import random
 import re
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
 import requests
 from bs4 import BeautifulSoup, Tag
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
@@ -37,6 +38,7 @@ except ImportError:
 
 SOURCES_DIR = Path(os.getenv("SOURCES_DIR", "./sources"))
 CLOUD_MODE = os.getenv("CLOUD_MODE", "0") == "1"
+MODE_LABEL = "Cloud" if CLOUD_MODE else "Local"
 ENABLE_PLAYWRIGHT = os.getenv("ENABLE_PLAYWRIGHT", "1") == "1" and async_playwright is not None
 ENABLE_PAGE_TEXT_FALLBACK = os.getenv("ENABLE_PAGE_TEXT_FALLBACK", "0") == "1"
 
@@ -45,6 +47,7 @@ REQUEST_WORKERS = int(os.getenv("REQUEST_WORKERS", "24"))
 PLAYWRIGHT_TABS = int(os.getenv("PLAYWRIGHT_TABS", "8"))
 PLAYWRIGHT_TIMEOUT_MS = int(os.getenv("PLAYWRIGHT_TIMEOUT_MS", "75000"))
 POST_LOAD_WAIT_MS = int(os.getenv("POST_LOAD_WAIT_MS", "1800"))
+PRICE_WAIT_MS = int(os.getenv("PRICE_WAIT_MS", "8000"))
 
 MIN_PRICE = int(os.getenv("MIN_PRICE", "1000000"))
 MAX_PRICE = int(os.getenv("MAX_PRICE", "300000000"))
@@ -103,6 +106,13 @@ BLOCK_MARKERS = (
     "verify you are human",
     "checking your browser",
 )
+BLOCK_STATUS_CODES = frozenset({401, 403, 429, 503})
+# Challenge pages are small. Large pages that merely mention "cloudflare" or
+# "captcha" in a script tag are normal product pages, not blocks.
+BLOCK_PAGE_MAX_CHARS = 30000
+
+# Resource types the price extraction never needs; blocking them speeds up pages.
+BLOCKED_RESOURCE_TYPES = frozenset({"image", "media", "font"})
 
 PRICE_PATTERN = re.compile(
     r"(?<!\d)(\d{1,3}(?:[.,\s]\d{3}){1,3}|\d{7,9})(?:\s*(?:₫|đ|vnd|dong))?",
@@ -132,8 +142,8 @@ class ScrapeResult:
     mode: str = "Unknown"
     error: str = ""
 
-    def to_sheet_row(self) -> list[str]:
-        now = time.localtime()
+    def to_sheet_row(self, now: time.struct_time | None = None) -> list[str]:
+        now = now or time.localtime()
         return [
             self.task.model,
             self.task.url,
@@ -176,17 +186,16 @@ def create_session() -> requests.Session:
     return session
 
 
-# A separate requests.Session is created per worker thread.
-_thread_local: dict[int, requests.Session] = {}
+# One requests.Session per worker thread.
+_thread_local = threading.local()
 
 
 def get_thread_session() -> requests.Session:
-    import threading
-
-    ident = threading.get_ident()
-    if ident not in _thread_local:
-        _thread_local[ident] = create_session()
-    return _thread_local[ident]
+    session = getattr(_thread_local, "session", None)
+    if session is None:
+        session = create_session()
+        _thread_local.session = session
+    return session
 
 
 # -----------------------------------------------------------------------------
@@ -305,8 +314,13 @@ def find_price(soup: BeautifulSoup, selectors: Sequence[str]) -> tuple[str, str]
 
 
 def looks_blocked(html: str, status_code: int) -> bool:
-    sample = html[:20000].lower()
-    return status_code in {401, 403, 429, 503} or any(marker in sample for marker in BLOCK_MARKERS)
+    if status_code in BLOCK_STATUS_CODES:
+        return True
+    # Only treat short pages as challenge pages (see BLOCK_PAGE_MAX_CHARS).
+    if len(html) > BLOCK_PAGE_MAX_CHARS:
+        return False
+    sample = html.lower()
+    return any(marker in sample for marker in BLOCK_MARKERS)
 
 
 # -----------------------------------------------------------------------------
@@ -318,16 +332,16 @@ def fetch_with_requests(task: ScrapeTask) -> ScrapeResult:
     try:
         response = session.get(task.url, timeout=REQUEST_TIMEOUT, allow_redirects=True)
         if looks_blocked(response.text, response.status_code):
-            return ScrapeResult(task, source=f"blocked-http-{response.status_code}", mode="Cloud" if CLOUD_MODE else "Local")
+            return ScrapeResult(task, source=f"blocked-http-{response.status_code}", mode=MODE_LABEL)
         response.raise_for_status()
         soup = BeautifulSoup(response.text, "lxml")
         price, source = find_price(soup, task.selectors)
-        return ScrapeResult(task, price, source, "Cloud" if CLOUD_MODE else "Local")
+        return ScrapeResult(task, price, source, MODE_LABEL)
     except requests.RequestException as exc:
-        return ScrapeResult(task, source="request-error", mode="Cloud" if CLOUD_MODE else "Local", error=str(exc))
+        return ScrapeResult(task, source="request-error", mode=MODE_LABEL, error=str(exc))
     except Exception as exc:
         log.exception("Unexpected requests error for %s", task.url)
-        return ScrapeResult(task, source="parse-error", mode="Cloud" if CLOUD_MODE else "Local", error=str(exc))
+        return ScrapeResult(task, source="parse-error", mode=MODE_LABEL, error=str(exc))
 
 
 def scrape_requests(tasks: Sequence[ScrapeTask]) -> list[ScrapeResult]:
@@ -342,7 +356,7 @@ def scrape_requests(tasks: Sequence[ScrapeTask]) -> list[ScrapeResult]:
             try:
                 result = future.result()
             except Exception as exc:
-                result = ScrapeResult(task, source="worker-error", mode="Cloud" if CLOUD_MODE else "Local", error=str(exc))
+                result = ScrapeResult(task, source="worker-error", mode=MODE_LABEL, error=str(exc))
             results.append(result)
             log.info("[%s] %s | %s | %s", result.task.dealer, result.task.model, result.price, result.source)
     return results
@@ -352,15 +366,30 @@ def scrape_requests(tasks: Sequence[ScrapeTask]) -> list[ScrapeResult]:
 # Playwright scraper
 # -----------------------------------------------------------------------------
 
+async def block_heavy_resources(route: Any) -> None:
+    if route.request.resource_type in BLOCKED_RESOURCE_TYPES:
+        await route.abort()
+    else:
+        await route.continue_()
+
+
+async def wait_for_price_element(page: Any, selectors: Sequence[str]) -> bool:
+    """Wait until a price element exists instead of sleeping a fixed time."""
+    candidates = [*selectors, *FALLBACK_SELECTORS]
+    try:
+        await page.wait_for_selector(", ".join(candidates), state="attached", timeout=PRICE_WAIT_MS)
+        return True
+    except Exception:
+        return False
+
+
 async def fetch_with_playwright(context: BrowserContext, task: ScrapeTask) -> ScrapeResult:
     page = await context.new_page()
     try:
         await page.goto(task.url, timeout=PLAYWRIGHT_TIMEOUT_MS, wait_until="domcontentloaded")
-        try:
-            await page.wait_for_load_state("networkidle", timeout=12000)
-        except Exception:
-            pass
-        await page.wait_for_timeout(POST_LOAD_WAIT_MS)
+        if not await wait_for_price_element(page, task.selectors):
+            # No price element appeared yet; give late scripts a fixed chance.
+            await page.wait_for_timeout(POST_LOAD_WAIT_MS)
         html = await page.content()
         soup = BeautifulSoup(html, "lxml")
         price, source = find_price(soup, task.selectors)
@@ -381,22 +410,27 @@ async def scrape_playwright_async(tasks: Sequence[ScrapeTask]) -> list[ScrapeRes
             headless=True,
             args=["--disable-dev-shm-usage", "--no-sandbox"],
         )
-        context = await browser.new_context(
-            user_agent=random.choice(USER_AGENTS),
-            locale="vi-VN",
-            viewport={"width": 1440, "height": 1000},
-            extra_http_headers={"Accept-Language": "vi-VN,vi;q=0.9,en;q=0.7"},
-        )
+        try:
+            context = await browser.new_context(
+                user_agent=random.choice(USER_AGENTS),
+                locale="vi-VN",
+                viewport={"width": 1440, "height": 1000},
+                extra_http_headers={"Accept-Language": "vi-VN,vi;q=0.9,en;q=0.7"},
+            )
+            try:
+                await context.route("**/*", block_heavy_resources)
 
-        async def worker(task: ScrapeTask) -> ScrapeResult:
-            async with semaphore:
-                result = await fetch_with_playwright(context, task)
-                log.info("[%s] %s | %s | %s", result.task.dealer, result.task.model, result.price, result.source)
-                return result
+                async def worker(task: ScrapeTask) -> ScrapeResult:
+                    async with semaphore:
+                        result = await fetch_with_playwright(context, task)
+                        log.info("[%s] %s | %s | %s", result.task.dealer, result.task.model, result.price, result.source)
+                        return result
 
-        results = await asyncio.gather(*(worker(task) for task in tasks))
-        await context.close()
-        await browser.close()
+                results = await asyncio.gather(*(worker(task) for task in tasks))
+            finally:
+                await context.close()
+        finally:
+            await browser.close()
         return list(results)
 
 
@@ -530,7 +564,9 @@ def scrape() -> list[ScrapeResult]:
     results.sort(key=lambda result: order[(result.task.dealer, result.task.url)])
 
     print_summary(results)
-    write_to_sheet([result.to_sheet_row() for result in results])
+    # One timestamp for the whole run so every row of a run matches.
+    run_time = time.localtime()
+    write_to_sheet([result.to_sheet_row(run_time) for result in results])
     return results
 
 
